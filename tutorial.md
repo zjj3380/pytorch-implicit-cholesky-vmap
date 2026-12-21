@@ -2,36 +2,36 @@
 
 When a PyTorch module contains an inner optimization or equilibrium solve,
 
-$$x^*(\theta) = \arg\min_x \Psi(x, \theta),$$
+$$x^{\ast}(\theta) = \arg\min_x \Psi(x, \theta),$$
 
 the fastest prototype is almost always unrolled backpropagation: run $T$ steps of gradient descent inside a `for` loop and let autograd trace straight through the loop.
 
 That works fine on well-conditioned toy layers. As soon as the system becomes stiff — elastic meshes, penalty-enforced boundary constraints, or coupled physics — unrolling breaks down on two fronts at once. Memory grows linearly as $O(T)$ with solver depth, and the truncated gradients lose most of their accuracy. In the benchmark below on an NVIDIA RTX 5060 Ti, **even when initialized at the exact equilibrium and paired with the exact diagonal Jacobi preconditioner plus momentum, 45 unrolled steps still had 90.0% relative gradient error** against `float64` finite differences.
 
-Switching to implicit differentiation fixed both issues without writing a single line of C++ or CUDA. Using nested `torch.func.vmap(hessian)` to assemble exact batched Hessians, `torch.linalg.cholesky_ex` for damped Newton solves, and a 25-line custom `torch.autograd.Function` that caches the forward Cholesky factor $L^*$, the 16-sample backward pass dropped to **2.26 ms** with **0.002% gradient error**.
+Switching to implicit differentiation fixed both issues without writing a single line of C++ or CUDA. Using nested `torch.func.vmap(hessian)` to assemble exact batched Hessians, `torch.linalg.cholesky_ex` for damped Newton solves, and a 25-line custom `torch.autograd.Function` that caches the forward Cholesky factor $L^{\ast}$, the 16-sample backward pass dropped to **2.26 ms** with **0.002% gradient error**.
 
 Below is the full implementation, head-to-head benchmarks against Matrix-Free Conjugate Gradient (CG) and Unrolled BP, and the exact DOF scaling point where dense Cholesky stops paying off.
 
 ---
 
-## 1. Implicit Differentiation and Reusing the Forward Factor $L^*$
+## 1. Implicit Differentiation and Reusing the Forward Factor $L^{\ast}$
 
-At convergence, the equilibrium state $x^*(\theta)$ satisfies the first-order optimality condition:
+At convergence, the equilibrium state $x^{\ast}(\theta)$ satisfies the first-order optimality condition:
 
-$$g(x^*(\theta), \theta) \equiv \nabla_x \Psi(x^*, \theta) = 0$$
+$$g(x^{\ast}(\theta), \theta) \equiv \nabla_x \Psi(x^{\ast}, \theta) = 0$$
 
 Differentiating both sides with respect to $\theta$ via the Implicit Function Theorem gives:
 
-$$H \frac{\mathrm{d}x^*}{\mathrm{d}\theta} = -\frac{\partial g}{\partial \theta}, \qquad H = \frac{\partial g}{\partial x} = \nabla_{xx}^2 \Psi(x^*, \theta)$$
+$$H \frac{\mathrm{d}x^{\ast}}{\mathrm{d}\theta} = -\frac{\partial g}{\partial \theta}, \qquad H = \frac{\partial g}{\partial x} = \nabla_{xx}^2 \Psi(x^{\ast}, \theta)$$
 
-Inside `backward`, we receive the upstream gradient $v = \frac{\partial \mathcal{L}}{\partial x^*}$. Instead of materializing the full Jacobian $\frac{\mathrm{d}x^*}{\mathrm{d}\theta}$, we run two steps:
+Inside `backward`, we receive the upstream gradient $v = \frac{\partial \mathcal{L}}{\partial x^{\ast}}$. Instead of materializing the full Jacobian $\frac{\mathrm{d}x^{\ast}}{\mathrm{d}\theta}$, we run two steps:
 
 1. Solve the linear adjoint system $H \lambda = v$ for $\lambda$.
 2. Compute one standard vector-Jacobian product (VJP):
 
-$$\frac{\mathrm{d}\mathcal{L}}{\mathrm{d}\theta} = -\lambda^\top \frac{\partial g(x^*, \theta)}{\partial \theta}$$
+$$\frac{\mathrm{d}\mathcal{L}}{\mathrm{d}\theta} = -\lambda^\top \frac{\partial g(x^{\ast}, \theta)}{\partial \theta}$$
 
-Here is the practical shortcut: if your forward pass already uses a Cholesky–Newton solver to find $x^*$, you already paid for the $O(B \cdot D^3)$ factorization $H = L^* (L^*)^\top$ at equilibrium. Saving `L_star` in `ctx.save_for_backward` turns the adjoint solve into a single batched triangular solve (`torch.cholesky_solve`) in $O(B \cdot D^2)$ time — no iterative CG loop and no truncation drift.
+Here is the practical shortcut: if your forward pass already uses a Cholesky–Newton solver to find $x^{\ast}$, you already paid for the $O(B \cdot D^3)$ factorization $H = L^{\ast} (L^{\ast})^\top$ at equilibrium. Saving `L_star` in `ctx.save_for_backward` turns the adjoint solve into a single batched triangular solve (`torch.cholesky_solve`) in $O(B \cdot D^2)$ time — no iterative CG loop and no truncation drift.
 
 ---
 
@@ -147,7 +147,7 @@ class CachedCholeskyEquilibriumFn(torch.autograd.Function):
 
 All timings are synchronized `torch.cuda.Event` medians after warmup; peak VRAM measures `torch.cuda.max_memory_allocated` above baseline; reference gradients come from `float64` central finite differences converged to $10^{-11}$.
 
-To keep the baseline fair, `UnrolledBP` is given the exact inverse Hessian diagonal as a Jacobi preconditioner, momentum `0.82`, and starts directly at the converged equilibrium $x^*$ (fixed-point unrolling).
+To keep the baseline fair, `UnrolledBP` is given the exact inverse Hessian diagonal as a Jacobi preconditioner, momentum `0.82`, and starts directly at the converged equilibrium $x^{\ast}$ (fixed-point unrolling).
 
 ### Experiment 1: Single-Step Gradient Accuracy, Latency & VRAM (`15x15`, 450 DOFs, $B=16$)
 
@@ -162,7 +162,7 @@ To keep the baseline fair, `UnrolledBP` is given the exact inverse Hessian diago
 | UnrolledBP (25 steps) | 94.742% | 0.9002 | 62.25 | 40.32 | 13.26 |
 | UnrolledBP (45 steps) | 90.004% | 0.9511 | 113.73 | 73.88 | 23.48 |
 
-*\*MatrixFreeCG isolates pure matrix-free backward differentiation given a pre-converged state $x^*$.*
+_Note: MatrixFreeCG isolates pure matrix-free backward differentiation given a pre-converged state $x^{\ast}$._
 
 ![Gradient Accuracy vs Latency](results/fig1_grad_vs_latency.png)
 
